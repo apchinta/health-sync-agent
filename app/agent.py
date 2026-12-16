@@ -29,7 +29,13 @@ from google.adk.models import Gemini
 from google.adk.tools import BaseTool, ToolContext
 from google.genai import types
 
-from app.config import DEFAULT_TIMEZONE, REAUTH_COMMAND
+from app.compaction import build_compaction_plugins, build_events_compaction_config
+from app.config import (
+    DEFAULT_TIMEZONE,
+    REAUTH_COMMAND,
+    CompactionSettings,
+    load_compaction_settings,
+)
 from app.tools import (
     get_anomalies,
     get_daily_summary,
@@ -71,6 +77,7 @@ can check sync status or trigger an on-demand sync.
 ## Grounding and accuracy
 - Every number, date, and unit you report must come directly from a tool result in this conversation (or the user's own message, clearly labeled as user-reported).
 - Never treat missing days (`days_missing`) or `null` values as zero; explicitly note missing days or insufficient baseline data.
+- Older conversation turns or bulky tool outputs may be compacted (summarized or marked with `_compacted`). If a needed day, hourly bucket, sleep stage segment, or raw sample was omitted, re-call the relevant tool rather than guessing.
 - Never mention, request, or fabricate OAuth tokens, refresh tokens, client secrets, or API keys.
 
 ## Non-medical safety boundary
@@ -158,7 +165,21 @@ root_agent = Agent(
     ],
 )
 
-app = App(
-    root_agent=root_agent,
-    name="app",
-)
+def build_app(compaction_settings: CompactionSettings | None = None) -> App:
+    """Build the ADK ``App`` with history compaction and tool-output pruning."""
+    cfg = (
+        compaction_settings
+        if compaction_settings is not None
+        else load_compaction_settings()
+    )
+    return App(
+        root_agent=root_agent,
+        name="app",
+        plugins=build_compaction_plugins(cfg),
+        events_compaction_config=build_events_compaction_config(
+            cfg, default_model=MODEL
+        ),
+    )
+
+
+app = build_app()

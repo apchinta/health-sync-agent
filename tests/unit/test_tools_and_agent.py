@@ -8,7 +8,15 @@ from unittest.mock import MagicMock
 import pytest
 import yaml
 
-from app.agent import MODEL, app, handle_tool_error, init_time_context, root_agent
+from app.agent import (
+    MODEL,
+    app,
+    build_app,
+    handle_tool_error,
+    init_time_context,
+    root_agent,
+)
+from app.compaction import HealthEventSummarizer, ToolOutputPruningPlugin
 from app.auth import InMemoryTokenStore, StoredToken, reset_token_store, set_token_store
 from app.config import SCOPES, load_settings
 from app.store import (
@@ -79,6 +87,14 @@ def test_agent_wiring_and_manifest_sync() -> None:
     assert MODEL == "gemini-3.8-flash"
     assert len(root_agent.tools) == 6
     assert root_agent.static_instruction
+    assert app.events_compaction_config is not None
+    assert app.events_compaction_config.token_threshold == 32_000
+    assert app.events_compaction_config.event_retention_size == 6
+    assert app.events_compaction_config.compaction_interval is None
+    assert isinstance(app.events_compaction_config.summarizer, HealthEventSummarizer)
+    assert app.events_compaction_config.summarizer.model_name == MODEL
+    assert any(isinstance(p, ToolOutputPruningPlugin) for p in app.plugins)
+    assert build_app().root_agent is root_agent
 
 
 @pytest.mark.asyncio

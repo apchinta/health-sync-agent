@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -64,6 +64,17 @@ DEFAULT_ANOMALY_LOOKBACK_DAYS = 14
 DEFAULT_BASELINE_DAYS = 14
 DEFAULT_MIN_BASELINE_DAYS = 5
 MAX_FIRESTORE_DOC_BYTES = 900_000  # Safety margin below Firestore's 1 MiB limit.
+
+# --- Conversation history compaction defaults ---
+DEFAULT_COMPACTION_ENABLED = True
+DEFAULT_COMPACTION_TOKEN_THRESHOLD = 32_000
+DEFAULT_COMPACTION_EVENT_RETENTION_SIZE = 6
+DEFAULT_COMPACTION_OVERLAP_SIZE = 2
+DEFAULT_COMPACTION_PRUNE_TOOL_OUTPUTS = True
+DEFAULT_COMPACTION_KEEP_RAW_TOOL_TURNS = 1
+DEFAULT_COMPACTION_MAX_OLD_TOOL_CHARS = 4_000
+DEFAULT_COMPACTION_TIMEOUT_MS = 60_000
+_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,200}$")
 PLACEHOLDER_PROJECT_IDS = frozenset({"", "your-gcp-project-id"})
 EMULATOR_DEFAULT_PROJECT = "demo-health-sync"
 
@@ -438,6 +449,138 @@ def _parse_float_env(name: str, default: float, *, minimum: float) -> float:
     return value
 
 
+def _parse_bool_env(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("true", "1", "yes", "on"):
+        return True
+    if raw in ("false", "0", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be a boolean (true/false), got {raw!r}")
+
+
+def _parse_optional_int_env(
+    name: str, default: int | None, *, minimum: int, maximum: int
+) -> int | None:
+    """Parse an integer env var where ``0`` disables the setting (returns ``None``)."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
+    if value == 0:
+        return None
+    if not (minimum <= value <= maximum):
+        raise ValueError(
+            f"{name} must be 0 (disabled) or between {minimum} and {maximum}, got {value}"
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class CompactionSettings:
+    """Validated settings for ADK session compaction and tool-output pruning."""
+
+    enabled: bool = DEFAULT_COMPACTION_ENABLED
+    token_threshold: int | None = DEFAULT_COMPACTION_TOKEN_THRESHOLD
+    event_retention_size: int = DEFAULT_COMPACTION_EVENT_RETENTION_SIZE
+    compaction_interval: int | None = None
+    overlap_size: int = DEFAULT_COMPACTION_OVERLAP_SIZE
+    summarizer_model: str | None = None
+    prune_tool_outputs: bool = DEFAULT_COMPACTION_PRUNE_TOOL_OUTPUTS
+    keep_raw_tool_turns: int = DEFAULT_COMPACTION_KEEP_RAW_TOOL_TURNS
+    max_old_tool_chars: int = DEFAULT_COMPACTION_MAX_OLD_TOOL_CHARS
+    timeout_ms: int = DEFAULT_COMPACTION_TIMEOUT_MS
+
+    def __post_init__(self) -> None:
+        if self.enabled and self.token_threshold is None and self.compaction_interval is None:
+            raise ValueError(
+                "At least one compaction trigger must be enabled "
+                "(HEALTH_COMPACTION_TOKEN_THRESHOLD or HEALTH_COMPACTION_INTERVAL), "
+                "or set HEALTH_COMPACTION_ENABLED=false."
+            )
+        if self.token_threshold is not None and self.token_threshold < 1:
+            raise ValueError("token_threshold must be >= 1 when set.")
+        if self.event_retention_size < 0:
+            raise ValueError("event_retention_size must be >= 0.")
+        if self.compaction_interval is not None and self.compaction_interval < 1:
+            raise ValueError("compaction_interval must be >= 1 when set.")
+        if self.overlap_size < 0:
+            raise ValueError("overlap_size must be >= 0.")
+        if self.keep_raw_tool_turns < 1:
+            raise ValueError("keep_raw_tool_turns must be >= 1.")
+        if self.max_old_tool_chars < 1:
+            raise ValueError("max_old_tool_chars must be >= 1.")
+        if self.timeout_ms < 1:
+            raise ValueError("timeout_ms must be >= 1.")
+        if self.summarizer_model is not None and not _MODEL_NAME_RE.fullmatch(
+            self.summarizer_model
+        ):
+            raise ValueError(
+                f"Invalid HEALTH_COMPACTION_SUMMARIZER_MODEL: {self.summarizer_model!r}"
+            )
+
+
+def load_compaction_settings() -> CompactionSettings:
+    """Read and validate history compaction settings from the environment.
+
+    Kept independent of ``load_settings()`` so importing ``app.agent`` reads only
+    compaction variables and never performs network I/O or ADC lookups.
+    """
+    summarizer_model = (
+        os.environ.get("HEALTH_COMPACTION_SUMMARIZER_MODEL", "").strip() or None
+    )
+    return CompactionSettings(
+        enabled=_parse_bool_env(
+            "HEALTH_COMPACTION_ENABLED", DEFAULT_COMPACTION_ENABLED
+        ),
+        token_threshold=_parse_optional_int_env(
+            "HEALTH_COMPACTION_TOKEN_THRESHOLD",
+            DEFAULT_COMPACTION_TOKEN_THRESHOLD,
+            minimum=1,
+            maximum=2_000_000,
+        ),
+        event_retention_size=_parse_int_env(
+            "HEALTH_COMPACTION_EVENT_RETENTION_SIZE",
+            DEFAULT_COMPACTION_EVENT_RETENTION_SIZE,
+            minimum=0,
+            maximum=200,
+        ),
+        compaction_interval=_parse_optional_int_env(
+            "HEALTH_COMPACTION_INTERVAL",
+            None,
+            minimum=1,
+            maximum=500,
+        ),
+        overlap_size=_parse_int_env(
+            "HEALTH_COMPACTION_OVERLAP_SIZE",
+            DEFAULT_COMPACTION_OVERLAP_SIZE,
+            minimum=0,
+            maximum=100,
+        ),
+        summarizer_model=summarizer_model,
+        prune_tool_outputs=_parse_bool_env(
+            "HEALTH_COMPACTION_PRUNE_TOOL_OUTPUTS",
+            DEFAULT_COMPACTION_PRUNE_TOOL_OUTPUTS,
+        ),
+        keep_raw_tool_turns=_parse_int_env(
+            "HEALTH_COMPACTION_KEEP_RAW_TOOL_TURNS",
+            DEFAULT_COMPACTION_KEEP_RAW_TOOL_TURNS,
+            minimum=1,
+            maximum=50,
+        ),
+        max_old_tool_chars=_parse_int_env(
+            "HEALTH_COMPACTION_MAX_OLD_TOOL_CHARS",
+            DEFAULT_COMPACTION_MAX_OLD_TOOL_CHARS,
+            minimum=500,
+            maximum=200_000,
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class Settings:
     """Runtime settings loaded from environment variables (no secrets logged)."""
@@ -462,6 +605,7 @@ class Settings:
     anomaly_z_notice: float
     anomaly_z_notable: float
     anomaly_rules: dict[str, AnomalyRule]
+    compaction: CompactionSettings = field(default_factory=CompactionSettings)
 
     def __repr__(self) -> str:
         return (
@@ -636,4 +780,5 @@ def load_settings() -> Settings:
         anomaly_z_notice=z_notice,
         anomaly_z_notable=z_notable,
         anomaly_rules=load_anomaly_rules(),
+        compaction=load_compaction_settings(),
     )
