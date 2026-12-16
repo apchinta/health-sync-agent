@@ -1,0 +1,341 @@
+{
+  "user_id": "demo-user-001",
+  "daily_summaries": {
+    "2026-12-08": {
+      "date": "2026-12-08",
+      "steps_count": 8200,
+      "distance_mm": 6150000,
+      "total_calories_kcal": 2280.0,
+      "active_energy_kcal": 540.0,
+      "active_minutes_by_level": {"LIGHT": 180, "MODERATE": 28, "VIGOROUS": 12},
+      "active_zone_minutes": {"fat_burn": 28, "cardio": 20, "peak": 4},
+      "heart_rate_min_bpm": 52.0,
+      "heart_rate_avg_bpm": 69.0,
+      "heart_rate_max_bpm": 142.0,
+      "resting_heart_rate_bpm": 58,
+      "hrv_avg_ms": 54.0,
+      "hrv_deep_sleep_rmssd_ms": 62.0,
+      "respiratory_rate_bpm": 14.2,
+      "sleep_minutes_asleep": 450,
+      "sleep_minutes_awake": 32,
+      "sleep_minutes_in_period": 482,
+      "sleep_session_count": 1,
+      "updated_at": "2026-12-15T20:00:00Z"
+    },
+    "2026-12-09": {
+      "date": "2026-12-09",
+      "steps_count": 9100,
+      "distance_mm": 6825000,
+      "total_calories_kcal": 2360.0,
+      "active_energy_kcal": 610.0,
+      "active_minutes_by_level": {"LIGHT": 195, "MODERATE": 32, "VIGOROUS": 15},
+      "active_zone_minutes": {"fat_burn": 30, "cardio": 24, "peak": 6},
+      "heart_rate_min_bpm": 51.0,
+      "heart_rate_avg_bpm": 70.0,
+      "heart_rate_max_bpm": 148.0,
+      "resting_heart_rate_bpm": 57,
+      "hrv_avg_ms": 56.0,
+      "hrv_deep_sleep_rmssd_ms": 64.0,
+      "respiratory_rate_bpm": 14.0,
+      "sleep_minutes_asleep": 465,
+      "sleep_minutes_awake": 28,
+      "sleep_minutes_in_period": 493,
+      "sleep_session_count": 1,
+      "updated_at": "2026-12-15T20:00:00Z"
+    },
+    "2026-12-11": {
+      "date": "2026-12-11",
+      "steps_count": 8500,
+      "distance_mm": 6375000,
+      "total_calories_kcal": 2310.0,
+      "active_energy_kcal": 560.0,
+      "active_minutes_by_level": {"LIGHT": 185, "MODERATE": 26, "VIGOROUS": 10},
+      "active_zone_minutes": {"fat_burn": 25, "cardio": 18, "peak": 2},
+      "heart_rate_min_bpm": 53.0,
+      "heart_rate_avg_bpm": 68.0,
+      "heart_rate_max_bpm": 136.0,
+      "resting_heart_rate_bpm": 59,
+      "hrv_avg_ms": 52.0,
+      "hrv_deep_sleep_rmssd_ms": 60.0,
+      "respiratory_rate_bpm": 14.4,
+      "sleep_minutes_asleep": 440,
+      "sleep_minutes_awake": 35,
+      "sleep_minutes_in_period": 475,
+      "sleep_session_count": 1,
+      "updated_at": "2026-12-15T20:00:00Z"
+    },
+    "2026-12-12": {
+      "date": "2026-12-12",
+      "steps_count": 10200,
+      "distance_mm": 7650000,
+      "total_calories_kcal": 2450.0,
+      "active_energy_kcal": 690.0,
+      "active_minutes_by_level": {"LIGHT": 210, "MODERATE": 40, "VIGOROUS": 18},
+      "active_zone_minutes": {"fat_burn": 36, "cardio": 30, "peak": 6},
+      "heart_rate_min_bpm": 52.0,
+      "heart_rate_avg_bpm": 71.0,
+      "heart_rate_max_bpm": 154.0,
+      "resting_heart_rate_bpm": 58,
+      "hrv_avg_ms": 55.0,
+      "hrv_deep_sleep_rmssd_ms": 63.0,
+      "respiratory_rate_bpm": 14.1,
+      "sleep_minutes_asleep": 470,
+      "sleep_minutes_awake": 30,
+      "sleep_minutes_in_period": 500,
+      "sleep_session_count": 1,
+      "updated_at": "2026-12-15T20:00:00Z"
+    },
+    "2026-12-13": {
+      "date": "2026-12-13",
+      "steps_count": 7800,
+      "distance_mm": 5850000,
+      "total_calories_kcal": 2220.0,
+      "active_energy_kcal": 490.0,
+      "active_minutes_by_level": {"LIGHT": 170, "MODERATE": 22, "VIGOROUS": 8},
+      "active_zone_minutes": {"fat_burn": 22, "cardio": 14, "peak": 0},
+      "heart_rate_min_bpm": 53.0,
+      "heart_rate_avg_bpm": 69.0,
+      "heart_rate_max_bpm": 130.0,
+      "resting_heart_rate_bpm": 58,
+      "hrv_avg_ms": 57.0,
+      "hrv_deep_sleep_rmssd_ms": 65.0,
+      "respiratory_rate_bpm": 14.3,
+      "sleep_minutes_asleep": 455,
+      "sleep_minutes_awake": 29,
+      "sleep_minutes_in_period": 484,
+      "sleep_session_count": 1,
+      "updated_at": "2026-12-15T20:00:00Z"
+    },
+    "2026-12-14": {
+      "date": "2026-12-14",
+      "steps_count": 8900,
+      "distance_mm": 6675000,
+      "total_calories_kcal": 2340.0,
+      "active_energy_kcal": 590.0,
+      "active_minutes_by_level": {"LIGHT": 190, "MODERATE": 30, "VIGOROUS": 14},
+      "active_zone_minutes": {"fat_burn": 28, "cardio": 22, "peak": 4},
+      "heart_rate_min_bpm": 54.0,
+      "heart_rate_avg_bpm": 72.0,
+      "heart_rate_max_bpm": 145.0,
+      "resting_heart_rate_bpm": 59,
+      "hrv_avg_ms": 53.0,
+      "hrv_deep_sleep_rmssd_ms": 61.0,
+      "respiratory_rate_bpm": 14.2,
+      "sleep_minutes_asleep": 445,
+      "sleep_minutes_awake": 34,
+      "sleep_minutes_in_period": 479,
+      "sleep_session_count": 1,
+      "updated_at": "2026-12-15T20:00:00Z"
+    },
+    "2026-12-15": {
+      "date": "2026-12-15",
+      "steps_count": 4100,
+      "distance_mm": 3075000,
+      "total_calories_kcal": 1950.0,
+      "active_energy_kcal": 260.0,
+      "active_minutes_by_level": {"LIGHT": 110, "MODERATE": 10, "VIGOROUS": 0},
+      "active_zone_minutes": {"fat_burn": 10, "cardio": 0, "peak": 0},
+      "heart_rate_min_bpm": 63.0,
+      "heart_rate_avg_bpm": 79.0,
+      "heart_rate_max_bpm": 118.0,
+      "resting_heart_rate_bpm": 70,
+      "hrv_avg_ms": 34.0,
+      "hrv_deep_sleep_rmssd_ms": 40.0,
+      "respiratory_rate_bpm": 14.8,
+      "sleep_minutes_asleep": 360,
+      "sleep_minutes_awake": 55,
+      "sleep_minutes_in_period": 415,
+      "sleep_session_count": 1,
+      "updated_at": "2026-12-15T20:00:00Z"
+    }
+  },
+  "intraday": {
+    "heart-rate_2026-12-14T14": {
+      "data_type": "heart-rate",
+      "bucket_key": "2026-12-14T14",
+      "bucket_start": "2026-12-14T14:00:00Z",
+      "bucket_end": "2026-12-14T15:00:00Z",
+      "date": "2026-12-14",
+      "count": 3,
+      "min": 64.0,
+      "max": 76.0,
+      "avg": 70.0,
+      "sum": null,
+      "samples": {
+        "2026-12-14T14:00:00Z": 64,
+        "2026-12-14T14:20:00Z": 70,
+        "2026-12-14T14:40:00Z": 76
+      },
+      "updated_at": "2026-12-15T20:00:00Z"
+    },
+    "heart-rate_2026-12-14T15": {
+      "data_type": "heart-rate",
+      "bucket_key": "2026-12-14T15",
+      "bucket_start": "2026-12-14T15:00:00Z",
+      "bucket_end": "2026-12-14T16:00:00Z",
+      "date": "2026-12-14",
+      "count": 3,
+      "min": 82.0,
+      "max": 145.0,
+      "avg": 115.0,
+      "sum": null,
+      "samples": {
+        "2026-12-14T15:05:00Z": 82,
+        "2026-12-14T15:25:00Z": 145,
+        "2026-12-14T15:50:00Z": 118
+      },
+      "updated_at": "2026-12-15T20:00:00Z"
+    },
+    "heart-rate_2026-12-14T16": {
+      "data_type": "heart-rate",
+      "bucket_key": "2026-12-14T16",
+      "bucket_start": "2026-12-14T16:00:00Z",
+      "bucket_end": "2026-12-14T17:00:00Z",
+      "date": "2026-12-14",
+      "count": 2,
+      "min": 68.0,
+      "max": 78.0,
+      "avg": 73.0,
+      "sum": null,
+      "samples": {
+        "2026-12-14T16:10:00Z": 78,
+        "2026-12-14T16:45:00Z": 68
+      },
+      "updated_at": "2026-12-15T20:00:00Z"
+    }
+  },
+  "sleep_sessions": {
+    "sleep-2026-12-15": {
+      "session_id": "sleep-2026-12-15",
+      "end_date": "2026-12-15",
+      "start_time": "2026-12-15T07:30:00Z",
+      "end_time": "2026-12-15T14:25:00Z",
+      "start_utc_offset": "-28800s",
+      "end_utc_offset": "-28800s",
+      "type": "STAGES",
+      "main_sleep": true,
+      "nap": false,
+      "processed": true,
+      "summary": {
+        "minutes_asleep": 360,
+        "minutes_awake": 55,
+        "minutes_to_fall_asleep": 12,
+        "minutes_after_wake_up": 5,
+        "minutes_in_sleep_period": 415,
+        "stages_summary": [
+          {"type": "DEEP", "minutes": 62, "count": 4},
+          {"type": "LIGHT", "minutes": 218, "count": 22},
+          {"type": "REM", "minutes": 80, "count": 5},
+          {"type": "AWAKE", "minutes": 55, "count": 18}
+        ]
+      },
+      "stages": [
+        {"type": "LIGHT", "start_time": "2026-12-15T07:30:00Z", "end_time": "2026-12-15T08:15:00Z"},
+        {"type": "DEEP", "start_time": "2026-12-15T08:15:00Z", "end_time": "2026-12-15T08:50:00Z"}
+      ],
+      "short_awakenings": [],
+      "out_of_bed_segments": [],
+      "updated_at": "2026-12-15T20:00:00Z"
+    }
+  },
+  "respiratory_rate_summaries": {
+    "resp-2026-12-15": {
+      "summary_id": "resp-2026-12-15",
+      "sample_time": "2026-12-15T14:25:00Z",
+      "date": "2026-12-15",
+      "full_sleep_stats": {"breaths_per_minute": 14.8, "standard_deviation": 1.1, "signal_to_noise": 5.2},
+      "deep_sleep_stats": {"breaths_per_minute": 14.2, "standard_deviation": 0.8, "signal_to_noise": 6.0},
+      "light_sleep_stats": {"breaths_per_minute": 14.9, "standard_deviation": 1.0, "signal_to_noise": 5.1},
+      "rem_sleep_stats": {"breaths_per_minute": 15.4, "standard_deviation": 1.3, "signal_to_noise": 4.8},
+      "updated_at": "2026-12-15T20:00:00Z"
+    }
+  },
+  "anomalies": {
+    "2026-12-15_resting_heart_rate_bpm": {
+      "id": "2026-12-15_resting_heart_rate_bpm",
+      "date": "2026-12-15",
+      "metric": "resting_heart_rate_bpm",
+      "unit": "bpm",
+      "value": 70.0,
+      "baseline_mean": 58.17,
+      "baseline_std": 0.75,
+      "baseline_days": 6,
+      "delta": 11.83,
+      "z_score": 15.72,
+      "direction": "above",
+      "severity": "notable",
+      "detected_at": "2026-12-15T20:00:00Z",
+      "disclaimer": "Informational only: this compares your readings against your own recent baseline and is not medical advice or a diagnosis. Consult a healthcare professional for any health concerns."
+    },
+    "2026-12-15_hrv_avg_ms": {
+      "id": "2026-12-15_hrv_avg_ms",
+      "date": "2026-12-15",
+      "metric": "hrv_avg_ms",
+      "unit": "ms",
+      "value": 34.0,
+      "baseline_mean": 54.5,
+      "baseline_std": 1.87,
+      "baseline_days": 6,
+      "delta": -20.5,
+      "z_score": -10.96,
+      "direction": "below",
+      "severity": "notable",
+      "detected_at": "2026-12-15T20:00:00Z",
+      "disclaimer": "Informational only: this compares your readings against your own recent baseline and is not medical advice or a diagnosis. Consult a healthcare professional for any health concerns."
+    },
+    "2026-12-15_sleep_minutes_asleep": {
+      "id": "2026-12-15_sleep_minutes_asleep",
+      "date": "2026-12-15",
+      "metric": "sleep_minutes_asleep",
+      "unit": "min",
+      "value": 360.0,
+      "baseline_mean": 454.17,
+      "baseline_std": 11.58,
+      "baseline_days": 6,
+      "delta": -94.17,
+      "z_score": -8.13,
+      "direction": "below",
+      "severity": "notable",
+      "detected_at": "2026-12-15T20:00:00Z",
+      "disclaimer": "Informational only: this compares your readings against your own recent baseline and is not medical advice or a diagnosis. Consult a healthcare professional for any health concerns."
+    }
+  },
+  "sync_state": {
+    "rollup__steps": {
+      "stream_key": "rollup__steps",
+      "category": "activity",
+      "last_synced_end": "2026-12-15",
+      "last_success_at": "2026-12-15T20:00:00Z",
+      "last_attempt_at": "2026-12-15T20:00:00Z",
+      "last_status": "ok",
+      "last_error": null,
+      "records_upserted": 7
+    },
+    "session__sleep": {
+      "stream_key": "session__sleep",
+      "category": "sleep",
+      "last_synced_end": "2026-12-15T20:00:00Z",
+      "last_success_at": "2026-12-15T20:00:00Z",
+      "last_attempt_at": "2026-12-15T20:00:00Z",
+      "last_status": "ok",
+      "last_error": null,
+      "records_upserted": 1
+    }
+  },
+  "sync_runs": {
+    "20261215T200000Z_demo0001": {
+      "run_id": "20261215T200000Z_demo0001",
+      "trigger": "scheduled",
+      "started_at": "2026-12-15T20:00:00Z",
+      "finished_at": "2026-12-15T20:00:04Z",
+      "status": "success",
+      "streams": {
+        "rollup__steps": {"status": "ok", "records_upserted": 7},
+        "session__sleep": {"status": "ok", "records_upserted": 1}
+      },
+      "records_upserted": 8,
+      "anomalies_flagged": 3,
+      "error_summary": null
+    }
+  }
+}

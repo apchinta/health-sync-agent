@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Optional macOS launchd agent template to run `python -m app.sync once` every
+  30 minutes (1800 seconds) while your Mac is awake and you are logged in.
+
+  NOT installed automatically. To enable:
+    1. Replace __PROJECT_DIR__ and __HOME__ with your actual absolute paths.
+    2. Copy to ~/Library/LaunchAgents/com.health-sync-agent.sync.plist
+    3. Load with:
+         launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.health-sync-agent.sync.plist
+    4. Unload with:
+         launchctl bootout gui/$(id -u)/com.health-sync-agent.sync
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.health-sync-agent.sync</string>
+
+  <key>WorkingDirectory</key>
+  <string>__PROJECT_DIR__</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PROJECT_DIR__/.venv/bin/python</string>
+    <string>-m</string>
+    <string>app.sync</string>
+    <string>once</string>
+  </array>
+
+  <key>StartInterval</key>
+  <integer>1800</integer>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/.config/health-sync-agent/sync.out.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>__HOME__/.config/health-sync-agent/sync.err.log</string>
+</dict>
+</plist>

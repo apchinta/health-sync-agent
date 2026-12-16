@@ -1,0 +1,509 @@
+rules_version = '2';
+
+// ===============================================================
+// Overview & Security Architecture (health-sync-agent — Phase 1)
+// ===============================================================
+//
+// `health-sync-agent` is a personal, single-user Python backend consisting of:
+//   1. A deterministic 30-minute Google Health API v4 sync runner (app/sync.py).
+//   2. A single-agent ADK Python chat service (app/agent.py, app/tools.py).
+//
+// There is NO browser or mobile Firebase client SDK accessing Cloud Firestore
+// in Phase 1. All reads and writes are performed exclusively server-side by
+// `google-cloud-firestore` (app/store.py, FirestoreHealthStore) authenticated
+// via Application Default Credentials (ADC) and authorized by Google Cloud IAM
+// (which bypasses Firestore Security Rules; grant least-privilege IAM such as
+// `roles/datastore.user` only to the backend principal on the dedicated GCP
+// project and database).
+//
+// Key security assumptions & invariants:
+//   - `{healthUserId}` is the canonical numeric/opaque Google Health API v4
+//     `healthUserId` returned by `GET v4/users/me/identity`. It is NOT a
+//     Firebase Authentication UID. Never compare `request.auth.uid` directly
+//     to `healthUserId`.
+//   - All documents contain sensitive personal health data (PII / health
+//     metrics) or operational sync state/locks. OAuth 2.0 access tokens,
+//     refresh tokens, and client secrets are NEVER stored in Firestore (they
+//     live in `TokenStore`, e.g., `~/.config/health-sync-agent/token.json`
+//     with mode 0600 in Phase 1).
+//   - All timestamps written by the Python backend are RFC-3339 UTC strings
+//     ending in `Z` (not native Firestore `timestamp` values).
+//   - Because zero client-SDK access is needed, EVERY client-SDK operation
+//     (unauthenticated, authenticated, or custom-claim) is unconditionally
+//     denied (`allow read, write: if false;`), where `read` covers `get` and
+//     `list` (including collection-group queries) and `write` covers `create`,
+//     `update`, and `delete`.
+//   - Because server-side IAM/ADC writes bypass Firestore Security Rules,
+//     schema, type, range, ID-sanitization, and document-size validation are
+//     enforced in Python (app/auth.py, app/config.py, app/sync.py,
+//     app/store.py, app/anomalies.py).
+//   - Local emulator note: when `FIRESTORE_EMULATOR_HOST` is set, the backend
+//     connects via `google-cloud-firestore`. If running against a
+//     rules-enforcing Firebase Firestore emulator, ensure the server client
+//     presents emulator admin/owner credentials (rather than unauthenticated
+//     credentials) so it mirrors production IAM bypass behavior.
+//   - Future client-SDK expansion (not active in Phase 1): before granting any
+//     direct client-SDK access, introduce a server-managed, authoritative
+//     binding between Firebase Auth `request.auth.uid` and `healthUserId` (or
+//     re-key under Firebase Auth UID / verified custom claim), keep
+//     `sync_state`, `sync_runs`, and `meta` strictly server-only, and add
+//     strict domain validator functions (`hasAll`, `hasOnly`, CEL type checks,
+//     string/list/map `.size()` limits, immutable-field checks, and native
+//     `timestamp` validation where appropriate) invoked in BOTH `create` and
+//     `update` rules (paired with explicit identity checks).
+//
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures (derived from
+// app/store.py, app/sync.py, app/anomalies.py, app/config.py, and app/auth.py).
+// Default database: `(default)` (configurable via `FIRESTORE_DATABASE`).
+//
+// Shared ID sanitization (app/store.py `sanitize_doc_id`):
+//   Matches `^[A-Za-z0-9_.:-]{1,200}$`, excludes `.`, `..`, and `__.*__`;
+//   otherwise falls back to a 24-character lowercase hex SHA-256 prefix.
+//
+// Shared timestamp string format:
+//   RFC-3339 UTC string ending in `Z`: `YYYY-MM-DDTHH:MM:SSZ` (or with
+//   microseconds `YYYY-MM-DDTHH:MM:SS.ffffffZ` via `format_rfc3339_utc`).
+//
+// ---------------------------------------------------------------
+// Collection: users
+// Path: users/{healthUserId}
+// Document ID: `{healthUserId}` matching `^[A-Za-z0-9_-]{1,128}$`
+//   (Google Health API v4 user ID; NOT a Firebase Auth UID; immutable).
+// Fields:
+//   - None written in Phase 1. Acts as a virtual/phantom parent container for
+//     the eight subcollections below.
+//
+// ---------------------------------------------------------------
+// Collection: users/{healthUserId}/daily_summaries
+// Document ID: `{dateId}` = `YYYY-MM-DD` (civil date, sanitized via
+//   `sanitize_doc_id`).
+// Write semantics: batched `set(..., merge=True)` across independent streams;
+//   metric fields are optional until populated by their respective stream.
+// Fields:
+//   - date: string (required, immutable, `YYYY-MM-DD`, equals `{dateId}`) -
+//     civil calendar date.
+//   - updated_at: string (required, RFC-3339 UTC `Z`) - sync run start time of
+//     most recent merge.
+//   - steps_count: int (optional, expected >= 0) - daily total steps.
+//   - distance_mm: int (optional, expected >= 0) - daily total distance (mm).
+//   - total_calories_kcal: float (optional, finite, rounded to 2 decimals,
+//     expected >= 0) - daily total energy expenditure (kcal).
+//   - active_energy_kcal: float (optional, finite, rounded to 2 decimals,
+//     expected >= 0) - daily active energy burned (kcal).
+//   - active_minutes_by_level: map<string, int> (optional, non-empty when
+//     written; keys are Google Health `activityLevel` strings, values are int
+//     minutes) - daily active minutes grouped by activity level.
+//   - active_zone_minutes: map<string, int> (optional, non-empty when written;
+//     allowed keys: `fat_burn`, `cardio`, `peak`; values are int minutes) -
+//     daily active zone minutes by heart-rate zone.
+//   - heart_rate_min_bpm: float (optional, finite, 2 decimals) - min HR (bpm).
+//   - heart_rate_avg_bpm: float (optional, finite, 2 decimals) - avg HR (bpm).
+//   - heart_rate_max_bpm: float (optional, finite, 2 decimals) - max HR (bpm).
+//   - resting_heart_rate_bpm: int (optional) - daily resting HR (bpm).
+//   - hrv_avg_ms: float (optional, finite, 2 decimals) - avg daily HRV (ms).
+//   - hrv_deep_sleep_rmssd_ms: float (optional, finite, 2 decimals) -
+//     deep-sleep RMSSD HRV (ms).
+//   - hrv_entropy: float (optional, finite, 4 decimals) - daily HRV entropy.
+//   - non_rem_hr_bpm: int (optional) - non-REM sleep heart rate (bpm).
+//   - respiratory_rate_bpm: float (optional, finite, 2 decimals) - daily
+//     respiratory rate (breaths/min).
+//   - sleep_minutes_asleep: int | null (optional, nullable) - sum of
+//     `minutes_asleep` across all `sleep_sessions` with `end_date == date`.
+//   - sleep_minutes_awake: int | null (optional, nullable) - sum of
+//     `minutes_awake` across all `sleep_sessions` with `end_date == date`.
+//   - sleep_minutes_in_period: int | null (optional, nullable) - sum of
+//     `minutes_in_sleep_period` across matching `sleep_sessions`.
+//   - sleep_session_count: int (optional, >= 0) - count of stored
+//     `sleep_sessions` ending on `date`.
+// Server-side queries: `where("date", ">=", start).where("date", "<=", end)`
+//   (tool span capped at 90 days; sorted in Python).
+//
+// ---------------------------------------------------------------
+// Collection: users/{healthUserId}/intraday
+// Document ID: `{bucketId}` = `{data_type}_{YYYY-MM-DDTHH}` (UTC hour bucket,
+//   sanitized via `sanitize_doc_id`).
+// Write semantics: `get_all` existing buckets, merge `samples` and recompute
+//   stats in Python, enforce compact JSON size <= 900,000 bytes
+//   (`MAX_FIRESTORE_DOC_BYTES`, below Firestore's 1 MiB limit), then batched
+//   `set(..., merge=False)`.
+// Fields:
+//   - data_type: string (required, immutable, enum: `steps`, `distance`,
+//     `active-energy-burned`, `active-minutes`, `active-zone-minutes`,
+//     `heart-rate`, `heart-rate-variability`) - intraday metric identifier.
+//   - bucket_key: string (required, immutable, `YYYY-MM-DDTHH` UTC) - hour key
+//     matching the suffix of `{bucketId}`.
+//   - bucket_start: string (required, immutable, `YYYY-MM-DDTHH:00:00Z`) -
+//     inclusive UTC start of the 1-hour bucket.
+//   - bucket_end: string (required, immutable, `YYYY-MM-DDTHH:00:00Z`,
+//     `bucket_start + 1h`) - exclusive UTC end of the 1-hour bucket.
+//   - date: string (required, immutable, `YYYY-MM-DD`) - UTC date of bucket.
+//   - count: int (required, >= 0) - count of samples with a finite numeric
+//     value.
+//   - min: float | null (required key, nullable when `count == 0`, 2 decimals).
+//   - max: float | null (required key, nullable when `count == 0`, 2 decimals).
+//   - avg: float | null (required key, nullable when `count == 0`, 2 decimals).
+//   - sum: float | null (required key, nullable; set only for additive types
+//     `steps`, `distance`, `active-energy-burned`, `active-minutes`,
+//     `active-zone-minutes` when `count > 0`; `null` for `heart-rate` and
+//     `heart-rate-variability`, 2 decimals).
+//   - samples: map<string, int | float | map> (required; total serialized doc
+//     <= 900,000 bytes; keyed by RFC-3339 UTC string, or
+//     `{rfc3339_utc}|{heartRateZone}` for `active-zone-minutes`):
+//       * `steps`: int (count)
+//       * `distance`: int (millimeters)
+//       * `active-energy-burned`: float (kcal, 3 decimals)
+//       * `active-minutes`: map { total: int, by_level: map<string, int> }
+//       * `active-zone-minutes`: map { minutes: int, zone: string }
+//       * `heart-rate`: int (bpm)
+//       * `heart-rate-variability`: map { rmssd_ms?: float, sdnn_ms?: float }
+//         (at least one key present, 2 decimals)
+//   - by_level_sum: map<string, int> (optional; present only when
+//     `data_type == "active-minutes"`) - summed minutes per activity level.
+//   - by_zone_sum: map<string, int> (optional; present only when
+//     `data_type == "active-zone-minutes"`) - summed minutes per HR zone.
+//   - updated_at: string (required, RFC-3339 UTC `Z`) - last write timestamp.
+// Server-side queries: batched `get_all(refs)` by deterministic `{bucketId}`
+//   (capped at 170 hourly buckets, i.e., 7 days + 2 boundary hours).
+//
+// ---------------------------------------------------------------
+// Collection: users/{healthUserId}/sleep_sessions
+// Document ID: `{sessionId}` = sanitized trailing segment of `dataPointName`
+//   or `name`; fallback is 24-char hex SHA-256 prefix of
+//   `{start_time}|{end_time}`.
+// Write semantics: batched `set(..., merge=False)`.
+// Fields:
+//   - session_id: string (required, immutable, equals `{sessionId}`).
+//   - end_date: string (required, `YYYY-MM-DD`) - civil end date from
+//     `interval.civilEndTime` (fallback: `end_time` in `HEALTH_TIMEZONE`).
+//   - start_time: string (required, RFC-3339 UTC `Z`) - session start time.
+//   - end_time: string (required, RFC-3339 UTC `Z`) - session end time.
+//   - start_utc_offset: string | null (required key, nullable) - raw
+//     `interval.startUtcOffset` string from Google Health API v4.
+//   - end_utc_offset: string | null (required key, nullable) - raw
+//     `interval.endUtcOffset` string from Google Health API v4.
+//   - type: string | null (required key, nullable) - Google Health sleep type.
+//   - main_sleep: bool | null (required key, nullable) - `metadata.mainSleep`.
+//   - nap: bool | null (required key, nullable) - `metadata.nap`.
+//   - processed: bool | null (required key, nullable) - `metadata.processed`.
+//   - summary: map (required; keys: `minutes_asleep`: int | null,
+//     `minutes_awake`: int | null, `minutes_to_fall_asleep`: int | null,
+//     `minutes_after_wake_up`: int | null,
+//     `minutes_in_sleep_period`: int | null,
+//     `stages_summary`: list<map { type: string | null, minutes: int | null,
+//     count: int | null }>).
+//   - stages: list<map> (required; entries have
+//     { type: string | null, start_time: string | null,
+//     end_time: string | null }).
+//   - short_awakenings: list<map> (required; raw `sleep.shortAwakenings`
+//     entries, `[]` when absent).
+//   - out_of_bed_segments: list<map> (required; raw `sleep.outOfBedSegments`
+//     entries, `[]` when absent).
+//   - updated_at: string (required, RFC-3339 UTC `Z`) - last write timestamp.
+// Server-side queries: `where("end_date", ">=", start).where("end_date", "<=",
+//   end)` (tool span capped at 90 days, or 7 days with stages; sorted in
+//   Python by `end_time`).
+//
+// ---------------------------------------------------------------
+// Collection: users/{healthUserId}/respiratory_rate_summaries
+// Document ID: `{summaryId}` = sanitized trailing segment of `dataPointName`
+//   or `name`, or `sample_time` (fallback: 24-char hex SHA-256 prefix of
+//   `sample_time`).
+// Write semantics: batched `set(..., merge=False)`.
+// Fields:
+//   - summary_id: string (required, immutable, equals `{summaryId}`).
+//   - sample_time: string (required, RFC-3339 UTC `Z`) -
+//     `sampleTime.physicalTime`.
+//   - date: string (required, `YYYY-MM-DD`) - civil date from
+//     `sampleTime.civilTime` (fallback: `sample_time` in `HEALTH_TIMEZONE`).
+//   - full_sleep_stats: map | null (required key, nullable; when non-null:
+//     { breaths_per_minute: float | null (2 dec),
+//       standard_deviation: float | null (3 dec),
+//       signal_to_noise: float | null (3 dec) }, at least one non-null).
+//   - deep_sleep_stats: map | null (required key, nullable; same shape).
+//   - light_sleep_stats: map | null (required key, nullable; same shape).
+//   - rem_sleep_stats: map | null (required key, nullable; same shape).
+//   - updated_at: string (required, RFC-3339 UTC `Z`) - last write timestamp.
+// Server-side queries: `where("date", ">=", start).where("date", "<=", end)`
+//   (sorted in Python by `sample_time`).
+//
+// ---------------------------------------------------------------
+// Collection: users/{healthUserId}/anomalies
+// Document ID: `{anomalyId}` = `{YYYY-MM-DD}_{metric}` (sanitized via
+//   `sanitize_doc_id`).
+// Write semantics: batched `set(..., merge=False)`; stale anomaly documents are
+//   removed via `get_all` + batched `delete` when a re-evaluated day returns
+//   within its trailing baseline.
+// Fields:
+//   - id: string (required, immutable, `{YYYY-MM-DD}_{metric}`, equals
+//     `{anomalyId}`).
+//   - date: string (required, immutable, `YYYY-MM-DD`, not in the future) -
+//     evaluated civil date.
+//   - metric: string (required, immutable, enum: `steps_count`,
+//     `total_calories_kcal`, `resting_heart_rate_bpm`, `hrv_avg_ms`,
+//     `respiratory_rate_bpm`, `sleep_minutes_asleep`).
+//   - unit: string (required, enum: `steps`, `kcal`, `bpm`, `ms`, `br/min`,
+//     `min`).
+//   - value: float (required, finite, 2 decimals) - observed daily value.
+//   - baseline_mean: float (required, finite, 2 decimals) - trailing mean.
+//   - baseline_std: float (required, finite, >= 0, 2 decimals) - trailing
+//     sample standard deviation.
+//   - baseline_days: int (required, 2..90, default 5..14) - number of prior
+//     non-null observations in the trailing baseline window.
+//   - delta: float (required, finite, 2 decimals) - `value - baseline_mean`.
+//   - z_score: float | null (required key, nullable when `baseline_std == 0`,
+//     2 decimals).
+//   - direction: string (required, enum: `above`, `below`).
+//   - severity: string (required, enum: `notice`, `notable`; non-clinical
+//     statistical labels).
+//   - detected_at: string (required, RFC-3339 UTC `Z`) - sync run start time.
+//   - disclaimer: string (required, non-empty, fixed `NON_MEDICAL_DISCLAIMER`
+//     text, < 500 chars) - informational-only non-medical disclaimer.
+// Server-side queries: `where("date", ">=", start).where("date", "<=", end)`
+//   (`metric` and `min_severity` filtered in Python; tool span capped at 90d).
+//
+// ---------------------------------------------------------------
+// Collection: users/{healthUserId}/sync_state
+// Document ID: `{streamKey}` = one of the 19 Phase 1 `StreamSpec.key` values
+//   (`rollup__steps`, `intraday__steps`, `rollup__distance`,
+//   `intraday__distance`, `rollup__total-calories`,
+//   `rollup__active-energy-burned`, `intraday__active-energy-burned`,
+//   `rollup__active-minutes`, `intraday__active-minutes`,
+//   `rollup__active-zone-minutes`, `intraday__active-zone-minutes`,
+//   `rollup__heart-rate`, `intraday__heart-rate`,
+//   `daily__daily-resting-heart-rate`, `intraday__heart-rate-variability`,
+//   `daily__daily-heart-rate-variability`, `session__sleep`,
+//   `summary__respiratory-rate-sleep-summary`,
+//   `daily__daily-respiratory-rate`), sanitized via `sanitize_doc_id`.
+// Write semantics: `set(..., merge=True)` so failed attempts preserve the
+//   prior watermark (`last_synced_end`), `last_success_at`, and
+//   `records_upserted`.
+// Fields:
+//   - stream_key: string (required, immutable, equals `{streamKey}`).
+//   - category: string (required, immutable, enum: `activity`, `heart_rate`,
+//     `sleep`).
+//   - last_attempt_at: string (required, RFC-3339 UTC `Z`).
+//   - last_status: string (required, enum: `ok`, `scope_missing`,
+//     `auth_required`, `error`).
+//   - last_error: string | null (required key, nullable; `null` when
+//     `last_status == "ok"`, sanitized secret-free message otherwise).
+//   - last_synced_end: string (optional until first `ok` sync; `YYYY-MM-DD` for
+//     daily rollup/summary streams, RFC-3339 UTC `Z` for intraday/sleep/
+//     respiratory streams) - watermark advanced only on full stream success.
+//   - last_success_at: string (optional until first `ok` sync; RFC-3339 UTC
+//     `Z`).
+//   - records_upserted: int (optional until first `ok` sync; >= 0).
+// Server-side queries: `collection("sync_state").stream()` (all stream docs).
+//
+// ---------------------------------------------------------------
+// Collection: users/{healthUserId}/sync_runs
+// Document ID: `{runId}` = `{YYYYMMDDTHHMMSSZ}_{8 lowercase hex chars}`
+//   (sanitized via `sanitize_doc_id`).
+// Write semantics: `set(run_doc)` (one immutable audit record per run attempt).
+// Fields:
+//   - run_id: string (required, immutable, equals `{runId}`).
+//   - trigger: string (required, immutable, enum: `scheduled`, `manual`).
+//   - started_at: string (required, immutable, RFC-3339 UTC `Z`).
+//   - finished_at: string (required, immutable, RFC-3339 UTC `Z`).
+//   - status: string (required, immutable, enum: `success`, `partial`,
+//     `auth_required`, `skipped_locked`, `error`).
+//   - streams: map<string, map> (required, immutable; `{}` when aborted before
+//     running streams; otherwise keyed by `stream_key` with either
+//     { status: "ok", records_upserted: int, skipped_malformed: int } or
+//     { status: "scope_missing" | "auth_required" | "error", error: string }).
+//   - records_upserted: int (required, immutable, >= 0).
+//   - anomalies_flagged: int (required, immutable, >= 0).
+//   - error_summary: string | null (required key, immutable, nullable; `null`
+//     on `success`, sanitized secret-free summary otherwise).
+// Server-side queries: `order_by("started_at", direction=DESCENDING).limit(1)`.
+//
+// ---------------------------------------------------------------
+// Collection: users/{healthUserId}/meta
+// Document ID: `{metaId}` — currently singleton `sync_lock` (lease-based mutex
+//   preventing overlapping scheduled and manual sync runs; 600s default TTL).
+// Write semantics: transactional `get` + `set` on acquire (when absent,
+//   expired, or owned by same `run_id`); transactional `get` + `delete` on
+//   release when `owner_run_id == run_id`.
+// Fields (for `sync_lock`):
+//   - owner_run_id: string (required, `{YYYYMMDDTHHMMSSZ}_{8 hex}`) - run ID
+//     currently holding the lock.
+//   - acquired_at: string (required, `YYYY-MM-DDTHH:MM:SSZ` UTC).
+//   - expires_at: string (required, `YYYY-MM-DDTHH:MM:SSZ` UTC,
+//     `acquired_at + ttl_seconds`, default 600s).
+// Server-side queries: transactional `get` on `meta/sync_lock`.
+//
+// ===============================================================
+// Access Matrix
+// ===============================================================
+//
+// Principal notation:
+//   - "server only (IAM/ADC)": Python backend using `google-cloud-firestore`
+//     with Application Default Credentials and Cloud IAM authorization
+//     (bypasses Firestore Security Rules).
+//   - "client SDK": any caller using Firebase Web/iOS/Android/REST client SDKs
+//     evaluated against these rules (unauthenticated, signed-in, or carrying
+//     custom claims).
+//
+// Collection: users/{healthUserId} (virtual parent; unused directly in Phase 1)
+//   get:    none (client SDK denied; server does not read parent doc)
+//   list:   none (client SDK denied; server does not list `users`)
+//   create: none (client SDK denied; server does not write parent doc)
+//   update: none (client SDK denied)
+//   delete: none (client SDK denied)
+//
+// Collection: users/{healthUserId}/daily_summaries/{dateId}
+//   get:    server only (IAM/ADC); client SDK DENIED
+//   list:   server only (IAM/ADC); client SDK DENIED
+//   create: server only (IAM/ADC); client SDK DENIED
+//   update: server only (IAM/ADC) -> merged metric fields + `updated_at`
+//           (`date` immutable); client SDK DENIED
+//   delete: none in app (client SDK DENIED)
+//
+// Collection: users/{healthUserId}/intraday/{bucketId}
+//   get:    server only (IAM/ADC); client SDK DENIED
+//   list:   server only (IAM/ADC); client SDK DENIED
+//   create: server only (IAM/ADC); client SDK DENIED
+//   update: server only (IAM/ADC) -> `samples`, recomputed stats (`count`,
+//           `min`, `max`, `avg`, `sum`, `by_level_sum`, `by_zone_sum`),
+//           `updated_at` (bucket identity fields immutable); client SDK DENIED
+//   delete: none in app (client SDK DENIED)
+//
+// Collection: users/{healthUserId}/sleep_sessions/{sessionId}
+//   get:    server only (IAM/ADC); client SDK DENIED
+//   list:   server only (IAM/ADC); client SDK DENIED
+//   create: server only (IAM/ADC); client SDK DENIED
+//   update: server only (IAM/ADC) -> full session replacement on re-sync
+//           (`session_id` immutable); client SDK DENIED
+//   delete: none in app (client SDK DENIED)
+//
+// Collection: users/{healthUserId}/respiratory_rate_summaries/{summaryId}
+//   get:    server only (IAM/ADC); client SDK DENIED
+//   list:   server only (IAM/ADC); client SDK DENIED
+//   create: server only (IAM/ADC); client SDK DENIED
+//   update: server only (IAM/ADC) -> full summary replacement on re-sync
+//           (`summary_id` immutable); client SDK DENIED
+//   delete: none in app (client SDK DENIED)
+//
+// Collection: users/{healthUserId}/anomalies/{anomalyId}
+//   get:    server only (IAM/ADC); client SDK DENIED
+//   list:   server only (IAM/ADC); client SDK DENIED
+//   create: server only (IAM/ADC); client SDK DENIED
+//   update: server only (IAM/ADC) -> recomputed flag fields (`id`, `date`,
+//           `metric` immutable); client SDK DENIED
+//   delete: server only (IAM/ADC, clears stale flags on re-evaluation);
+//           client SDK DENIED
+//
+// Collection: users/{healthUserId}/sync_state/{streamKey}
+//   get:    server only (IAM/ADC); client SDK DENIED
+//   list:   server only (IAM/ADC); client SDK DENIED
+//   create: server only (IAM/ADC); client SDK DENIED
+//   update: server only (IAM/ADC) -> `last_attempt_at`, `last_status`,
+//           `last_error`, and on success `last_synced_end`, `last_success_at`,
+//           `records_upserted` (`stream_key`, `category` immutable);
+//           client SDK DENIED
+//   delete: none in app (client SDK DENIED)
+//
+// Collection: users/{healthUserId}/sync_runs/{runId}
+//   get:    server only (IAM/ADC); client SDK DENIED
+//   list:   server only (IAM/ADC); client SDK DENIED
+//   create: server only (IAM/ADC); client SDK DENIED
+//   update: none in app (append-only run log; client SDK DENIED)
+//   delete: none in app (append-only run log; client SDK DENIED)
+//
+// Collection: users/{healthUserId}/meta/{metaId} (singleton: `sync_lock`)
+//   get:    server only (IAM/ADC, transactional); client SDK DENIED
+//   list:   none in app (client SDK DENIED)
+//   create: server only (IAM/ADC, transactional lease acquire);
+//           client SDK DENIED
+//   update: server only (IAM/ADC, transactional takeover/refresh on expiry or
+//           same `owner_run_id`) -> `owner_run_id`, `acquired_at`,
+//           `expires_at`; client SDK DENIED
+//   delete: server only (IAM/ADC, transactional release when `owner_run_id`
+//           matches); client SDK DENIED
+//
+// Catch-all: /{document=**} (any other root collection, nested subcollection,
+//   future Phase 2 path such as `exercises`, or collection-group query)
+//   get/list/create/update/delete: client SDK DENIED
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions & Domain Validators
+    // ===============================================================
+    //
+    // Intentionally omitted in Phase 1: because every client-SDK read and
+    // write is unconditionally denied (`if false`), defining unused auth
+    // helpers or `isValid*` validators would produce compiler warnings and
+    // risk introducing a misleading `request.auth.uid == healthUserId`
+    // helper (`healthUserId` is a Google Health API v4 ID, NOT a Firebase
+    // Auth UID). See the header note before enabling any future client SDK.
+
+    // ===============================================================
+    // Collection Rules (Server-Only via Cloud IAM / ADC)
+    // ===============================================================
+
+    // Per-user Google Health root (virtual parent in Phase 1).
+    // `healthUserId` is NOT a Firebase Auth UID.
+    match /users/{healthUserId} {
+      allow read, write: if false;
+
+      // Merged civil-date rollups and daily summaries (YYYY-MM-DD).
+      match /daily_summaries/{dateId} {
+        allow read, write: if false;
+      }
+
+      // UTC hourly intraday sample buckets ({data_type}_{YYYY-MM-DDTHH}).
+      match /intraday/{bucketId} {
+        allow read, write: if false;
+      }
+
+      // Reconciled sleep sessions, summaries, and stage segments.
+      match /sleep_sessions/{sessionId} {
+        allow read, write: if false;
+      }
+
+      // Per-sleep-session respiratory rate statistics.
+      match /respiratory_rate_summaries/{summaryId} {
+        allow read, write: if false;
+      }
+
+      // Deterministic rolling-baseline anomaly flags ({YYYY-MM-DD}_{metric}).
+      match /anomalies/{anomalyId} {
+        allow read, write: if false;
+      }
+
+      // Per-stream sync watermarks and last-attempt status.
+      match /sync_state/{streamKey} {
+        allow read, write: if false;
+      }
+
+      // Append-only sync execution history and per-stream outcome logs.
+      match /sync_runs/{runId} {
+        allow read, write: if false;
+      }
+
+      // Operational metadata (currently singleton lease document `sync_lock`).
+      match /meta/{metaId} {
+        allow read, write: if false;
+      }
+    }
+
+    // ===============================================================
+    // Default-Deny Recursive Catch-All
+    // ===============================================================
+    //
+    // Denies all client-SDK reads (get, list, and collection-group queries)
+    // and writes (create, update, delete) on every unmatched root collection,
+    // deeper nested subcollection, and future Phase 2 collection (e.g.,
+    // `users/{healthUserId}/exercises/{exerciseId}`).
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
