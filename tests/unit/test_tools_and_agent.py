@@ -82,10 +82,26 @@ def test_agent_wiring_and_manifest_sync() -> None:
         (Path(__file__).resolve().parents[2] / "agents-cli-manifest.yaml").read_text()
     )
     assert root_agent.name == manifest["create_params"]["root_agent_name"]
+    assert root_agent.mode == "chat"
     assert app.name == "app"
     assert app.root_agent is root_agent
     assert MODEL == "gemini-3.8-flash"
-    assert len(root_agent.tools) == 6
+    sub_by_name = {sa.name: sa for sa in root_agent.sub_agents}
+    assert set(sub_by_name) == {
+        "health_data_agent",
+        "anomaly_analyst_agent",
+        "sync_ops_agent",
+    }
+    coord_tool_names = {
+        getattr(t, "name", None) or getattr(t, "__name__", "")
+        for t in root_agent.tools
+    }
+    assert coord_tool_names == {
+        "run_health_review",
+        "health_data_agent",
+        "anomaly_analyst_agent",
+        "sync_ops_agent",
+    }
     assert root_agent.static_instruction
     assert app.events_compaction_config is not None
     assert app.events_compaction_config.token_threshold == 32_000

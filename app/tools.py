@@ -23,8 +23,11 @@ client secrets, or raw stack traces.
 from __future__ import annotations
 
 import re
+import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
+
+from google.adk.tools import ToolContext
 
 from app.auth import get_token_health, get_token_store, resolve_health_user_id
 from app.config import (
@@ -51,6 +54,7 @@ from app.store import (
 )
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SAFE_RUN_ID_RE = re.compile(r"[^A-Za-z0-9_-]")
 _UNLINKED_MESSAGE = f"No Google Health account linked yet. Run {REAUTH_COMMAND}."
 
 
@@ -63,9 +67,10 @@ def _parse_iso_date(value: str, field_name: str) -> tuple[date | None, str | Non
         return None, f"{field_name} is not a valid calendar date: {value!r}."
 
 
-def _validate_date_range(
+def validate_date_range(
     start_date: str, end_date: str | None, *, max_days: int
 ) -> tuple[str, str] | dict[str, Any]:
+    """Validate an inclusive ``YYYY-MM-DD`` date range against ``max_days``."""
     start_d, err = _parse_iso_date(start_date, "start_date")
     if err or start_d is None:
         return {"status": "error", "error_code": "invalid_input", "message": err}
@@ -91,6 +96,9 @@ def _validate_date_range(
             "message": f"Date range covers {span} days, exceeding the {max_days}-day limit.",
         }
     return start_d.isoformat(), end_d.isoformat()
+
+
+_validate_date_range = validate_date_range
 
 
 def _enrich_daily_doc(doc: dict[str, Any]) -> dict[str, Any]:
@@ -648,4 +656,178 @@ def get_anomalies(
         "baseline_ready": baseline_ready,
         "count": len(anomalies),
         "anomalies": anomalies,
+    }
+
+
+def _workflow_run_id(tool_context: ToolContext) -> str:
+    """Build a unique, non-numeric, branch-safe ``run_id`` for ``run_node``.
+
+    ADK's dynamic node scheduler rejects all-digit explicit ``run_id`` values
+    and replays cached outputs when a ``Workflow`` is invoked twice without a
+    distinct ``run_id``.
+    """
+    fc_id = getattr(tool_context, "function_call_id", None)
+    inv_id = getattr(tool_context, "invocation_id", None)
+    if isinstance(fc_id, str) and fc_id.strip():
+        raw = (
+            f"{inv_id}-{fc_id}"
+            if isinstance(inv_id, str) and inv_id.strip()
+            else fc_id
+        )
+        safe = _SAFE_RUN_ID_RE.sub("_", raw).strip("_")[:120]
+        if safe:
+            return f"fc-{safe}"
+    return f"wf-{uuid.uuid4().hex[:16]}"
+
+
+async def run_sync_if_stale(
+    tool_context: ToolContext,
+    force: bool = False,
+    check_only: bool = False,
+    backfill_days: int = 0,
+    categories: list[str] | None = None,
+) -> dict[str, Any]:
+    """Check Google Health sync status and trigger a sync only if stale (or forced).
+
+    Executes the deterministic sequential ``sync_if_stale_workflow`` ADK graph:
+    it always calls ``get_sync_status`` first and runs ``trigger_sync`` only when
+    the last sync is stale (or ``force=True``). Never triggers a sync when
+    ``check_only=True`` or when the status check returns an error.
+
+    Args:
+        force: When True, trigger a sync even if the latest run is recent.
+            Cannot be combined with ``check_only=True``.
+        check_only: When True, inspect sync status and skip triggering a sync.
+        backfill_days: Optional backfill window (0 to 90) if a sync runs.
+            Use 0 for a normal incremental sync.
+        categories: Optional non-empty subset of ``"activity"``,
+            ``"heart_rate"``, and ``"sleep"`` if a sync runs.
+
+    Returns:
+        A dict with ``status``, ``workflow``, ``action`` (``sync_executed``,
+        ``sync_attempted``, or ``skipped``), ``sync_triggered``, ``reason``,
+        ``status_before``, and ``sync_result``.
+    """
+    if not isinstance(force, bool) or not isinstance(check_only, bool):
+        return {
+            "status": "error",
+            "error_code": "invalid_input",
+            "message": "force and check_only must be booleans.",
+        }
+    if isinstance(backfill_days, bool) or not isinstance(backfill_days, int):
+        return {
+            "status": "error",
+            "error_code": "invalid_input",
+            "message": f"backfill_days must be an integer between 0 and {MAX_BACKFILL_DAYS}.",
+        }
+    if categories is not None and (
+        not isinstance(categories, list)
+        or not all(isinstance(c, str) for c in categories)
+    ):
+        return {
+            "status": "error",
+            "error_code": "invalid_input",
+            "message": f"categories must be a non-empty subset of {list(CATEGORIES)}.",
+        }
+
+    from app.workflows import SyncPipelineInput, build_sync_if_stale_workflow
+
+    workflow = build_sync_if_stale_workflow()
+    result = await tool_context.run_node(
+        workflow,
+        node_input=SyncPipelineInput(
+            force=force,
+            check_only=check_only,
+            backfill_days=backfill_days,
+            categories=categories,
+        ),
+        run_id=_workflow_run_id(tool_context),
+        use_sub_branch=True,
+    )
+    if isinstance(result, dict):
+        return result
+    return {
+        "status": "error",
+        "error_code": "internal_error",
+        "message": "sync_if_stale_workflow did not return a structured result.",
+    }
+
+
+async def run_health_review(
+    start_date: str,
+    tool_context: ToolContext,
+    end_date: str | None = None,
+    include_sleep: bool = True,
+    min_severity: str = "notice",
+    metric: str | None = None,
+) -> dict[str, Any]:
+    """Run a holistic multi-metric health review over a date range (max 90 days).
+
+    Executes the deterministic ``health_review_workflow`` ADK graph: validates
+    the window, fetches daily summaries (with Python-computed aggregates),
+    compact sleep sessions, and rolling-baseline anomalies in parallel, then
+    evaluates completeness and attaches non-clinical safety metadata.
+
+    Args:
+        start_date: Inclusive start date in ``YYYY-MM-DD`` format (civil date).
+        end_date: Optional inclusive end date in ``YYYY-MM-DD`` format.
+            Defaults to ``start_date``. Maximum span is 90 days.
+        include_sleep: Whether to include compact sleep session and respiratory
+            rate summaries (raw stage timelines are never fetched here).
+        min_severity: Minimum anomaly severity to include: ``"notice"``
+            (default) or ``"notable"``.
+        metric: Optional anomaly metric filter (one of ``"steps_count"``,
+            ``"total_calories_kcal"``, ``"resting_heart_rate_bpm"``,
+            ``"hrv_avg_ms"``, ``"respiratory_rate_bpm"``, or
+            ``"sleep_minutes_asleep"``).
+
+    Returns:
+        A dict with ``status``, ``workflow``, ``start_date``, ``end_date``,
+        ``summary``, ``safety`` (including ``requires_disclaimer`` and
+        ``disclaimer``), ``daily_summary``, ``sleep``, and ``anomalies``.
+    """
+    if not isinstance(start_date, str) or (
+        end_date is not None and not isinstance(end_date, str)
+    ):
+        return {
+            "status": "error",
+            "error_code": "invalid_input",
+            "message": "start_date and end_date must be YYYY-MM-DD strings.",
+        }
+    if not isinstance(include_sleep, bool):
+        return {
+            "status": "error",
+            "error_code": "invalid_input",
+            "message": "include_sleep must be a boolean.",
+        }
+    if not isinstance(min_severity, str) or (
+        metric is not None and not isinstance(metric, str)
+    ):
+        return {
+            "status": "error",
+            "error_code": "invalid_input",
+            "message": "min_severity and metric must be strings.",
+        }
+
+    from app.workflows import HealthReviewInput, build_health_review_workflow
+
+    workflow = build_health_review_workflow()
+    result = await tool_context.run_node(
+        workflow,
+        node_input=HealthReviewInput(
+            start_date=start_date,
+            end_date=end_date,
+            include_sleep=include_sleep,
+            min_severity=min_severity,
+            metric=metric,
+        ),
+        run_id=_workflow_run_id(tool_context),
+        use_sub_branch=True,
+    )
+    if isinstance(result, dict):
+        return result
+    return {
+        "status": "error",
+        "error_code": "internal_error",
+        "message": "health_review_workflow did not return a structured result.",
     }

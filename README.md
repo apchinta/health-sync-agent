@@ -3,7 +3,10 @@
 A personal, single-user Google Health sync service and conversational ADK Python agent.
 
 - **Deterministic 30-minute sync (`app/sync.py`):** Pulls reconciled data from the [Google Health API v4](https://developers.google.com/health) (`health.googleapis.com/v4`) using read-only OAuth 2.0 scopes, deduplicates and upserts into Cloud Firestore (daily summaries, hourly-bucketed intraday samples, sleep sessions, and respiratory rate summaries), and computes non-clinical rolling-baseline anomaly flags. Zero LLM calls run during background syncs.
-- **ADK Python chat agent (`app/agent.py`, `app/tools.py`):** Single `LlmAgent` (`health_sync_agent`) with 6 tools (`get_sync_status`, `trigger_sync`, `get_daily_summary`, `query_intraday_metrics`, `get_sleep_sessions`, `get_anomalies`) for querying trends, explaining anomalies, checking sync health, and triggering on-demand syncs.
+- **ADK 2.x Coordinator, specialists & workflows (`app/agent.py`, `app/sub_agents.py`, `app/workflows.py`, `app/tools.py`):**
+  - **Coordinator/Dispatcher (`health_sync_agent`, `mode="chat"`):** Routes requests, handles out-of-scope and read-only/secret refusals directly, and synthesizes concise Markdown replies (with no raw Firestore or sync-triggering tools attached directly).
+  - **Least-privilege specialists (`mode="single_turn"`, isolated sub-branches):** `health_data_agent` (`get_daily_summary`, `query_intraday_metrics`, `get_sleep_sessions`), `anomaly_analyst_agent` (`get_anomalies`, `get_daily_summary`), and `sync_ops_agent` (`get_sync_status`, `trigger_sync`, `run_sync_if_stale`).
+  - **Deterministic ADK 2.x graph `Workflow` pipelines:** `sync_if_stale_workflow` (sequential status check → conditional sync/skip routing → normalized report, via `run_sync_if_stale`) and `health_review_workflow` (validate → parallel fan-out across daily/sleep/anomalies → `JoinNode` → completeness evaluation → non-clinical safety gate, via `run_health_review`).
 
 See [.agents-cli-spec.md](.agents-cli-spec.md) for the full design and Phase 2/3 roadmap.
 

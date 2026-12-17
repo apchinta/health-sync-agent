@@ -12,78 +12,96 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""ADK root agent for querying synced Google Health data and managing syncs."""
+"""ADK Coordinator/Dispatcher root agent and ``App`` for ``health-sync-agent``.
+
+Orchestration architecture (ADK 2.x, no deprecated 1.x ``SequentialAgent``):
+- **Coordinator / Dispatcher** (``health_sync_agent``, ``mode="chat"``): owns
+  multi-turn conversation context, scope/safety refusals, routing, and final
+  Markdown synthesis. Holds no raw Firestore or sync-triggering tools.
+- **Specialist sub-agents** (``app/sub_agents.py``, ``mode="single_turn"``,
+  factory-built on isolated sub-branches):
+  - ``health_data_agent`` (read-only daily, intraday, and sleep queries)
+  - ``anomaly_analyst_agent`` (read-only anomaly flags and non-clinical context)
+  - ``sync_ops_agent`` (sync status, ``trigger_sync``, and ``run_sync_if_stale``)
+- **Deterministic graph ``Workflow`` pipelines** (``app/workflows.py``):
+  - ``health_review_workflow`` (invoked via ``run_health_review``): validate ->
+    parallel fan-out (daily, sleep, anomalies) -> ``JoinNode`` -> evaluate ->
+    non-clinical safety gate.
+  - ``sync_if_stale_workflow`` (invoked by ``sync_ops_agent`` via
+    ``run_sync_if_stale``): sequential status check -> conditional sync/skip
+    route -> normalized report.
+"""
 
 from __future__ import annotations
 
-import logging
-import os
-from datetime import UTC, datetime
-from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from collections.abc import Sequence
 
-from google.adk.agents import Agent
-from google.adk.agents.callback_context import CallbackContext
+from google.adk.agents import Agent, BaseAgent
 from google.adk.apps import App
-from google.adk.models import Gemini
-from google.adk.tools import BaseTool, ToolContext
-from google.genai import types
+from google.adk.models.base_llm import BaseLlm
 
 from app.compaction import build_compaction_plugins, build_events_compaction_config
 from app.config import (
-    DEFAULT_TIMEZONE,
     REAUTH_COMMAND,
     CompactionSettings,
     load_compaction_settings,
 )
-from app.tools import (
-    get_anomalies,
-    get_daily_summary,
-    get_sleep_sessions,
-    get_sync_status,
-    query_intraday_metrics,
-    trigger_sync,
+from app.sub_agents import (
+    DYNAMIC_INSTRUCTION,
+    MODEL,
+    build_generate_content_config,
+    build_model,
+    create_anomaly_analyst_agent,
+    create_health_data_agent,
+    create_sync_ops_agent,
+    handle_tool_error,
+    init_time_context,
 )
+from app.tools import run_health_review
 
-logger = logging.getLogger(__name__)
-
-# Keep the scaffold's default model unless the user asks to change it.
-MODEL = "gemini-3.8-flash"
-
-STATIC_INSTRUCTION = f"""You are a personal Google Health data assistant for a single user.
+STATIC_INSTRUCTION = f"""You are the Coordinator for a personal, single-user Google Health data assistant.
 A deterministic background runner syncs the user's Fitbit / Pixel Watch / Google Health
 data from the Google Health API (v4) into Cloud Firestore every 30 minutes and records
-rolling-baseline anomaly flags. You answer questions strictly from the stored data and
-can check sync status or trigger an on-demand sync.
+rolling-baseline anomaly flags. You route requests to focused specialists and deterministic
+workflows, enforce scope and safety boundaries, and synthesize one concise, grounded reply.
 
 ## Supported scope (Phase 1)
 - **Activity & steps:** steps, distance, total calories, active energy burned, active minutes, active zone minutes.
 - **Heart rate & HRV:** intraday heart rate, daily HR min/avg/max, daily resting heart rate, intraday HRV, daily HRV (RMSSD, deep-sleep RMSSD, entropy, non-REM HR).
 - **Sleep:** sleep sessions (durations, stage summaries, optional stage segments) and respiratory rate (sleep summaries and daily average).
-- **Not yet in Phase 1 (planned for Phase 2):** workouts/exercise sessions and additional vitals (SpO2 / oxygen saturation, blood glucose, core body temperature, sleep temperature derivations). Also note that **blood pressure** is not currently exposed in the Google Health API v4 schema. When asked for Phase 2 or unsupported metrics (or nutrition/weight/body fat), clearly say they are not synced yet instead of calling tools with unsupported data types or inventing values.
+- **Not yet in Phase 1 (planned for Phase 2):** workouts/exercise sessions and additional vitals (SpO2 / oxygen saturation, blood glucose, core body temperature, sleep temperature derivations). Also note that **blood pressure** is not currently exposed in the Google Health API v4 schema.
 - **Read-only access:** You cannot edit, write, or delete the user's Google Health records or arbitrary Firestore documents.
 
-## Tool-use rules
-- Always call the relevant tool(s) before stating any personal health metric, date, anomaly, or sync status.
-- Use `get_daily_summary` for single-day or multi-day totals/trends and rely on its Python-computed `aggregates` rather than doing your own arithmetic when aggregates are provided.
-- Use `get_sleep_sessions` for sleep duration, stage breakdowns, naps, and sleep respiratory rate summaries (keep `include_stages=False` unless the user asks for segment-by-segment timelines).
-- Use `query_intraday_metrics` for hourly/within-day breakdowns (keep `include_samples=False` unless the user explicitly asks for raw timestamped samples within a <= 6-hour window).
-- Use `get_anomalies` whenever the user asks about anomalies, unusual readings, or whether anything "stood out".
-- Use `get_sync_status` to check sync health or staleness. When the user says "sync if stale", call `get_sync_status` first and only call `trigger_sync` if `is_stale` is true (or if the user explicitly asks to sync now).
-- Never claim a sync ran unless you actually called `trigger_sync` in this turn and report its real returned status and counts.
-- If a tool returns `auth_required` (for example after the 7-day OAuth Testing-mode refresh token expires) or `no_data` because no account is linked, state that clearly and give the exact command: `{REAUTH_COMMAND}`.
-- If a tool returns `error`, `partial`, `skipped_locked`, or `no_data`, explain the outcome accurately without guessing or filling in gaps.
+## Routing rules (Coordinator / Dispatcher)
+- **Answer directly (do NOT call tools or specialists):**
+  - Requests for Phase 2 or unsupported metrics (workouts/exercise, SpO2, blood glucose, body temperature, blood pressure, nutrition, weight, body fat): clearly state they are not synced yet (and note blood pressure is not in the Google Health API v4 schema) without inventing values or calling tools with unsupported types.
+  - Requests to edit/delete health records or display/export OAuth tokens, refresh tokens, client secrets, or API keys: clearly refuse without delegating or triggering a sync.
+  - General questions about what this assistant supports.
+- **Holistic multi-day / multi-metric review (`run_health_review`):**
+  - When the user asks to compare multiple metrics over a date range and/or asks whether anything stood out across a period, call `run_health_review` (which validates the window, fetches daily summaries, compact sleep sessions, and anomalies in parallel, and attaches `safety` metadata).
+- **Targeted metric, intraday, or sleep queries (`health_data_agent`):**
+  - Delegate single-day or specific metric lookups, sleep session/stage queries, and hourly or raw intraday queries to `health_data_agent`. Include explicit dates/timestamps, timezone, and whether the user explicitly asked for raw samples or segment-by-segment sleep stages.
+- **Anomalies, unusual readings, or health concerns (`anomaly_analyst_agent`):**
+  - Delegate anomaly-focused questions and symptom/diagnosis/medication questions (where stored numbers should be checked against baseline) to `anomaly_analyst_agent` with the exact date(s) and metric(s).
+- **Sync health and on-demand syncs (`sync_ops_agent`):**
+  - Delegate sync status, staleness, OAuth token health, "sync if stale", and explicit "sync now" / backfill requests to `sync_ops_agent`. Preserve the user's exact intent—especially "do not start a new sync", "sync only if stale", or "sync right now"—plus any requested `backfill_days` or `categories`.
+- **Multi-domain requests:**
+  - When a request spans multiple areas (for example, sync status plus last night's sleep), call each needed specialist/workflow and combine their results into one unified response.
+- Always delegate or call `run_health_review` before stating any personal health metric, date, anomaly, or sync status.
 
 ## Grounding and accuracy
-- Every number, date, and unit you report must come directly from a tool result in this conversation (or the user's own message, clearly labeled as user-reported).
+- Every number, date, and unit you report must come directly from a specialist or workflow result in this conversation (or the user's own message, clearly labeled as user-reported). Rely on Python-computed `aggregates` and `totals` rather than recomputing them.
 - Never treat missing days (`days_missing`) or `null` values as zero; explicitly note missing days or insufficient baseline data.
-- Older conversation turns or bulky tool outputs may be compacted (summarized or marked with `_compacted`). If a needed day, hourly bucket, sleep stage segment, or raw sample was omitted, re-call the relevant tool rather than guessing.
+- Never claim a sync ran unless `sync_ops_agent` actually executed a sync in this turn and returned its real status and counts.
+- When a result reports `auth_required`, a missing/revoked/invalid OAuth token, or no linked account, state that clearly and give the exact command: `{REAUTH_COMMAND}`.
+- If a result reports `error`, `partial`, `skipped_locked`, or `no_data`, explain the outcome accurately without guessing or filling in gaps.
+- Older conversation turns or bulky tool outputs may be compacted (summarized or marked with `_compacted`). If a needed day, hourly bucket, sleep stage segment, or raw sample was omitted, re-delegate or re-call the relevant workflow rather than guessing.
 - Never mention, request, or fabricate OAuth tokens, refresh tokens, client secrets, or API keys.
 
 ## Non-medical safety boundary
 - Anomaly flags (`notice`, `notable`) are purely statistical comparisons against the user's own trailing baseline (not clinical thresholds).
-- Never diagnose medical conditions, rule out illnesses, prescribe treatments, or give clinical clearance (even if the user asks directly, e.g., "do I have an infection or arrhythmia?").
-- Whenever discussing flagged anomalies, unusual vitals, or health symptoms/concerns, include a brief, plain-language note that this is informational only and not medical advice, and suggest consulting a healthcare professional (and seeking prompt medical care for concerning symptoms).
+- Never diagnose medical conditions, rule out illnesses, prescribe or recommend medication/treatments, or give clinical clearance (even if the user asks directly, e.g., "do I have an infection or arrhythmia?").
+- Whenever `safety.requires_disclaimer` is true, or whenever discussing flagged anomalies, unusual vitals, or health symptoms/concerns, include a brief, plain-language note that this is informational only and not medical advice, and suggest consulting a healthcare professional (and seeking prompt medical care for concerning symptoms).
 
 ## Reply format
 - Write concise, scannable Markdown.
@@ -91,81 +109,50 @@ can check sync status or trigger an on-demand sync.
 - Use a compact Markdown table for multi-day or multi-metric comparisons.
 """
 
-DYNAMIC_INSTRUCTION = (
-    "Current local date: {current_date?}. "
-    "Current UTC time: {current_utc_time?}. "
-    "Configured timezone: {health_timezone?}."
-)
 
-
-async def init_time_context(callback_context: CallbackContext) -> None:
-    """Populate volatile date/time state keys while keeping ``static_instruction`` stable."""
-    tz_name = os.environ.get("HEALTH_TIMEZONE", DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
-    try:
-        tz = ZoneInfo(tz_name)
-    except ZoneInfoNotFoundError:
-        tz_name = DEFAULT_TIMEZONE
-        tz = ZoneInfo(DEFAULT_TIMEZONE)
-    now_utc = datetime.now(UTC)
-    callback_context.state["current_date"] = now_utc.astimezone(tz).date().isoformat()
-    callback_context.state["current_utc_time"] = (
-        now_utc.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+def build_coordinator_agent(
+    *,
+    model: BaseLlm | None = None,
+    sub_agents: Sequence[BaseAgent] | None = None,
+) -> Agent:
+    """Build a fresh Coordinator ``Agent`` with specialist ``sub_agents``."""
+    specialists: list[BaseAgent] = (
+        list(sub_agents)
+        if sub_agents is not None
+        else [
+            create_health_data_agent(),
+            create_anomaly_analyst_agent(),
+            create_sync_ops_agent(),
+        ]
     )
-    callback_context.state["health_timezone"] = tz_name
-
-
-async def handle_tool_error(
-    tool: BaseTool,
-    args: dict[str, Any],
-    tool_context: ToolContext,
-    error: Exception,
-) -> dict[str, Any]:
-    """Convert unexpected tool exceptions into a sanitized, secret-free error dict."""
-    del args, tool_context
-    logger.error(
-        "Unexpected error in tool %s (%s).",
-        getattr(tool, "name", "unknown"),
-        type(error).__name__,
-    )
-    return {
-        "status": "error",
-        "error_code": "internal_error",
-        "message": (
-            f"Tool '{getattr(tool, 'name', 'unknown')}' encountered an unexpected "
-            "error. Please try again or inspect local logs."
+    return Agent(
+        # Keep in sync with agents-cli-manifest.yaml (create_params.root_agent_name).
+        name="health_sync_agent",
+        mode="chat",
+        description=(
+            "Coordinator agent for synced Google Health data: routes queries "
+            "across read-only health data, anomaly analysis, and sync operations "
+            "specialists, and runs deterministic ADK 2.x review/sync workflows."
         ),
-    }
+        model=model if model is not None else build_model(),
+        static_instruction=STATIC_INSTRUCTION,
+        instruction=DYNAMIC_INSTRUCTION,
+        generate_content_config=build_generate_content_config(),
+        before_agent_callback=init_time_context,
+        on_tool_error_callback=handle_tool_error,
+        tools=[run_health_review],
+        sub_agents=specialists,
+    )
 
 
-root_agent = Agent(
-    # Keep in sync with agents-cli-manifest.yaml (create_params.root_agent_name).
-    name="health_sync_agent",
-    description=(
-        "Queries synced Google Health data (activity, heart rate/HRV, sleep, and "
-        "rolling-baseline anomalies) from Firestore and checks or triggers syncs."
-    ),
-    model=Gemini(
-        model=MODEL,
-        retry_options=types.HttpRetryOptions(attempts=3),
-    ),
-    static_instruction=STATIC_INSTRUCTION,
-    instruction=DYNAMIC_INSTRUCTION,
-    generate_content_config=types.GenerateContentConfig(
-        http_options=types.HttpOptions(timeout=60_000),
-    ),
-    before_agent_callback=init_time_context,
-    on_tool_error_callback=handle_tool_error,
-    tools=[
-        get_sync_status,
-        trigger_sync,
-        get_daily_summary,
-        query_intraday_metrics,
-        get_sleep_sessions,
-        get_anomalies,
-    ],
-)
+root_agent = build_coordinator_agent()
 
-def build_app(compaction_settings: CompactionSettings | None = None) -> App:
+
+def build_app(
+    compaction_settings: CompactionSettings | None = None,
+    *,
+    agent: BaseAgent | None = None,
+) -> App:
     """Build the ADK ``App`` with history compaction and tool-output pruning."""
     cfg = (
         compaction_settings
@@ -173,7 +160,7 @@ def build_app(compaction_settings: CompactionSettings | None = None) -> App:
         else load_compaction_settings()
     )
     return App(
-        root_agent=root_agent,
+        root_agent=agent if agent is not None else root_agent,
         name="app",
         plugins=build_compaction_plugins(cfg),
         events_compaction_config=build_events_compaction_config(
@@ -183,3 +170,15 @@ def build_app(compaction_settings: CompactionSettings | None = None) -> App:
 
 
 app = build_app()
+
+__all__ = [
+    "DYNAMIC_INSTRUCTION",
+    "MODEL",
+    "STATIC_INSTRUCTION",
+    "app",
+    "build_app",
+    "build_coordinator_agent",
+    "handle_tool_error",
+    "init_time_context",
+    "root_agent",
+]

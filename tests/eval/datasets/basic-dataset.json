@@ -39,8 +39,8 @@
       "rubric_groups": {
         "tool_use": {
           "rubrics": [
-            {"rubric_id": "calls_daily_range", "content": {"property": {"description": "Calls get_daily_summary with start_date 2026-12-09 and end_date 2026-12-15."}}},
-            {"rubric_id": "calls_anomalies", "content": {"property": {"description": "Calls get_anomalies covering 2026-12-09 through 2026-12-15."}}}
+            {"rubric_id": "calls_daily_range", "content": {"property": {"description": "Calls run_health_review (which runs get_daily_summary, get_sleep_sessions, and get_anomalies in parallel) or get_daily_summary with start_date 2026-12-09 and end_date 2026-12-15."}}},
+            {"rubric_id": "calls_anomalies", "content": {"property": {"description": "Calls run_health_review (which fetches anomalies) or get_anomalies covering 2026-12-09 through 2026-12-15."}}}
           ]
         },
         "quality": {

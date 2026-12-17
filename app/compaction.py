@@ -38,6 +38,7 @@ import json
 import logging
 import math
 import re
+from collections import deque
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -92,6 +93,10 @@ _ANOMALY_COMPACT_FIELDS: tuple[str, ...] = (
 )
 _SUMMARY_FIRST_KEYS: tuple[str, ...] = (
     "status",
+    "workflow",
+    "action",
+    "sync_triggered",
+    "reason",
     "error_code",
     "message",
     "reauth_command",
@@ -112,8 +117,12 @@ _SUMMARY_FIRST_KEYS: tuple[str, ...] = (
     "prior_days_available",
     "count",
     "bucket_count",
+    "summary",
+    "safety",
     "aggregates",
+    "daily_aggregates",
     "totals",
+    "sleep_totals",
     "overall_stats",
     "by_severity",
     "by_metric",
@@ -128,6 +137,10 @@ _SUMMARY_FIRST_KEYS: tuple[str, ...] = (
 )
 _PRESERVED_SCALAR_KEYS: tuple[str, ...] = (
     "status",
+    "workflow",
+    "action",
+    "sync_triggered",
+    "reason",
     "error_code",
     "message",
     "reauth_command",
@@ -149,6 +162,15 @@ _PRESERVED_SCALAR_KEYS: tuple[str, ...] = (
 )
 _MAX_SCALAR_STR_CHARS = 200
 _AUTH_FUNCTION_RESPONSE_NAME = "adk_request_credential"
+# Matches ADK's fenced formatting when replaying another agent's tool response
+# (e.g. a mode="single_turn" specialist) into the coordinator's later turns.
+_OTHER_AGENT_PREAMBLE_PREFIX = (
+    "For context: below is a transcript of what another agent did"
+)
+_QUOTED_BEGIN = "<<<BEGIN_QUOTED_AGENT_CONTENT>>>"
+_QUOTED_END = "<<<END_QUOTED_AGENT_CONTENT>>>"
+_QUOTED_ELIDED = "<<<ELIDED_MARKER>>>"
+_QUOTED_TOOL_HEADER_SUFFIX = "` tool returned result:"
 
 HEALTH_COMPACTION_PROMPT_TEMPLATE = (
     "You are compacting earlier conversation history between a single user and "
@@ -551,6 +573,120 @@ def _compact_sync(
     return _reorder_summary_first(ordered), changed
 
 
+def _compact_sync_if_stale(
+    response: Mapping[str, Any], *, max_chars: int
+) -> tuple[dict[str, Any], bool]:
+    if _serialized_len(response) <= max_chars:
+        return dict(response), False
+
+    collapsed = dict(response)
+    changed = False
+    sub_budget = max(256, max_chars // 2)
+
+    for key, inner_tool in (
+        ("status_before", "get_sync_status"),
+        ("sync_result", "trigger_sync"),
+    ):
+        section = collapsed.get(key)
+        if isinstance(section, Mapping):
+            compacted_section, section_changed = _compact_sync(
+                inner_tool, section, max_chars=sub_budget
+            )
+            if section_changed:
+                collapsed[key] = compacted_section
+                changed = True
+
+    if changed:
+        collapsed["_compacted"] = _compacted_note(
+            "run_sync_if_stale",
+            "compacted nested sync status/result stream details",
+        )
+    return _reorder_summary_first(collapsed), changed
+
+
+def _compact_health_review(
+    response: Mapping[str, Any], *, max_chars: int
+) -> tuple[dict[str, Any], bool]:
+    collapsed = dict(response)
+    changed = False
+
+    # Always strip any raw sleep timeline segments if present.
+    sleep = collapsed.get("sleep")
+    if isinstance(sleep, Mapping) and isinstance(sleep.get("sessions"), list):
+        has_timelines = any(
+            isinstance(s, Mapping)
+            and any(field in s for field in _SLEEP_TIMELINE_FIELDS)
+            for s in sleep["sessions"]
+        )
+        if has_timelines:
+            collapsed["sleep"], sleep_changed = _compact_sleep(
+                sleep, max_chars=max(256, max_chars)
+            )
+            changed = changed or sleep_changed
+
+    if _serialized_len(collapsed) <= max_chars:
+        if changed:
+            collapsed["_compacted"] = _compacted_note(
+                "run_health_review", "omitted nested sleep timeline segments"
+            )
+            return _reorder_summary_first(collapsed), True
+        return collapsed, False
+
+    sub_budget = max(256, max_chars // 3)
+    daily = collapsed.get("daily_summary")
+    if isinstance(daily, Mapping):
+        comp_daily, d_changed = _compact_daily_summary(daily, max_chars=sub_budget)
+        if d_changed:
+            collapsed["daily_summary"] = comp_daily
+            changed = True
+
+    sleep_now = collapsed.get("sleep")
+    if isinstance(sleep_now, Mapping):
+        comp_sleep, s_changed = _compact_sleep(sleep_now, max_chars=sub_budget)
+        if s_changed:
+            collapsed["sleep"] = comp_sleep
+            changed = True
+
+    anomalies = collapsed.get("anomalies")
+    if isinstance(anomalies, Mapping):
+        comp_anom, a_changed = _compact_anomalies(anomalies, max_chars=sub_budget)
+        if a_changed:
+            collapsed["anomalies"] = comp_anom
+            changed = True
+
+    if changed:
+        collapsed["_compacted"] = _compacted_note(
+            "run_health_review",
+            "compacted nested daily/sleep/anomaly sections; summary, aggregates, "
+            "and safety metadata kept",
+        )
+    ordered = _reorder_summary_first(collapsed)
+    if _serialized_len(ordered) <= max_chars:
+        return ordered, changed
+
+    # Tighter pass: keep summary, safety, and (if they fit) aggregates & totals.
+    slim = {
+        k: v
+        for k, v in ordered.items()
+        if k not in ("daily_summary", "sleep", "anomalies")
+    }
+    if isinstance(daily, Mapping) and isinstance(daily.get("aggregates"), Mapping):
+        slim["daily_aggregates"] = daily["aggregates"]
+    if isinstance(sleep_now, Mapping) and isinstance(sleep_now.get("totals"), Mapping):
+        slim["sleep_totals"] = sleep_now["totals"]
+    slim["_compacted"] = _compacted_note(
+        "run_health_review",
+        "omitted nested section bodies; summary and safety metadata kept",
+    )
+    slim_ordered = _reorder_summary_first(slim)
+    if _serialized_len(slim_ordered) <= max_chars:
+        return slim_ordered, True
+
+    slim_ordered.pop("daily_aggregates", None)
+    slim_ordered.pop("sleep_totals", None)
+    return _reorder_summary_first(slim_ordered), True
+
+
 def _compact_generic(
     tool_name: str,
     response: Mapping[str, Any],
@@ -617,6 +753,10 @@ def compact_tool_response(
         compacted, changed = _compact_anomalies(response, max_chars=max_chars)
     elif name in ("get_sync_status", "trigger_sync"):
         compacted, changed = _compact_sync(name, response, max_chars=max_chars)
+    elif name == "run_sync_if_stale":
+        compacted, changed = _compact_sync_if_stale(response, max_chars=max_chars)
+    elif name == "run_health_review":
+        compacted, changed = _compact_health_review(response, max_chars=max_chars)
     else:
         compacted, changed = dict(response), False
 
@@ -645,19 +785,56 @@ def _compacted_timestamp_ranges(events: Sequence[Event]) -> list[tuple[float, fl
     return ranges
 
 
-def _count_protected_function_responses(
+def _elide_quote_markers(text: str) -> str:
+    return text.replace(_QUOTED_BEGIN, _QUOTED_ELIDED).replace(
+        _QUOTED_END, _QUOTED_ELIDED
+    )
+
+
+def _event_visible_to_branch(current_branch: str | None, event: Event) -> bool:
+    """Mirror ADK's branch visibility check (root sees all; sub-branch sees ancestors)."""
+    if not current_branch or not event.branch:
+        return True
+    return current_branch == event.branch or current_branch.startswith(
+        f"{event.branch}."
+    )
+
+
+def _is_other_agent_event(current_agent_name: str | None, event: Event) -> bool:
+    return bool(
+        current_agent_name
+        and event.author != current_agent_name
+        and event.author != "user"
+    )
+
+
+def _classify_session_tool_responses(
     events: Sequence[Event],
     *,
     current_invocation_id: str | None,
     keep_raw_tool_turns: int,
-) -> int:
-    """Count live ``function_response`` parts in the latest N invocations.
+    current_agent_name: str | None = None,
+    current_branch: str | None = None,
+) -> tuple[
+    int,
+    dict[tuple[str, str], deque[Mapping[str, Any]]],
+    dict[tuple[str, str], int],
+]:
+    """Partition live session ``function_response`` parts for pruning.
 
     Uses ``session.events`` and ``invocation_id`` instead of scanning
     ``llm_request.contents`` for ``role == "user"`` because ADK inserts
     transient dynamic instructions (when ``static_instruction`` is set) as a
     ``role="user"`` message *after* the latest ``function_response`` during a
     tool-call continuation.
+
+    Also separates other-agent ``function_response`` events (which ADK replays
+    into the coordinator's later turns as fenced text blocks rather than
+    ``Part.function_response``) so specialist sub-branch calls neither inflate
+    the coordinator's direct protected count nor bypass pruning on later turns.
+
+    Returns:
+        ``(protected_direct, older_quoted_by_key, kept_quoted_counts)``.
     """
     invocation_ids: list[str] = []
     seen: set[str] = set()
@@ -672,23 +849,154 @@ def _count_protected_function_responses(
         invocation_ids.append(current_invocation_id)
 
     kept_ids = set(invocation_ids[-keep_raw_tool_turns:])
-    if not kept_ids:
-        return 0
-
     compacted_ranges = _compacted_timestamp_ranges(events)
-    protected = 0
+    protected_direct = 0
+    older_quoted: dict[tuple[str, str], deque[Mapping[str, Any]]] = {}
+    kept_quoted_counts: dict[tuple[str, str], int] = {}
+
     for event in events:
         if event.actions and event.actions.compaction:
             continue
-        if event.invocation_id not in kept_ids:
-            continue
         if any(start <= event.timestamp <= end for start, end in compacted_ranges):
             continue
+        if not _event_visible_to_branch(current_branch, event):
+            continue
+
+        is_kept = event.invocation_id in kept_ids
+        is_other = _is_other_agent_event(current_agent_name, event)
         for fr in event.get_function_responses():
             if fr.name == _AUTH_FUNCTION_RESPONSE_NAME:
                 continue
-            protected += 1
-    return protected
+            if is_other:
+                key = (event.author, _elide_quote_markers(str(fr.name)))
+                if is_kept:
+                    kept_quoted_counts[key] = kept_quoted_counts.get(key, 0) + 1
+                elif isinstance(fr.response, Mapping):
+                    older_quoted.setdefault(key, deque()).append(fr.response)
+            elif is_kept:
+                protected_direct += 1
+
+    return protected_direct, older_quoted, kept_quoted_counts
+
+
+def _parse_quoted_tool_result(text: str) -> tuple[str, str, str] | None:
+    """Parse an ADK-fenced other-agent tool result part in linear time."""
+    if not text.startswith("[") or not text.endswith(f"\n{_QUOTED_END}"):
+        return None
+    first_nl = text.find("\n")
+    if first_nl == -1:
+        return None
+    header = text[:first_nl]
+    if not header.endswith(_QUOTED_TOOL_HEADER_SUFFIX):
+        return None
+    sep = header.find("] `")
+    if sep <= 1:
+        return None
+    author = header[1:sep]
+    tool_name = header[sep + 3 : -len(_QUOTED_TOOL_HEADER_SUFFIX)]
+    if not tool_name:
+        return None
+    begin_prefix = f"{_QUOTED_BEGIN}\n"
+    body_start = first_nl + 1
+    if not text.startswith(begin_prefix, body_start):
+        return None
+    body = text[body_start + len(begin_prefix) : -(len(_QUOTED_END) + 1)]
+    return author, tool_name, body
+
+
+def _quoted_body_needs_compaction(tool_name: str, body: str, *, max_chars: int) -> bool:
+    if len(body) > max_chars:
+        return True
+    if tool_name == "query_intraday_metrics" and "'samples':" in body:
+        return True
+    if tool_name in ("get_sleep_sessions", "run_health_review") and any(
+        f"'{field}':" in body for field in _SLEEP_TIMELINE_FIELDS
+    ):
+        return True
+    return False
+
+
+def _prune_quoted_tool_outputs(
+    contents: Sequence[types.Content],
+    *,
+    older_quoted_by_key: Mapping[tuple[str, str], deque[Mapping[str, Any]]],
+    kept_quoted_counts: Mapping[tuple[str, str], int],
+    max_chars: int,
+) -> tuple[list[types.Content], int]:
+    """Compact older-turn fenced sub-agent tool results without breaking fencing."""
+    new_contents = list(contents)
+    pruned_count = 0
+
+    for content_idx, content in enumerate(contents):
+        parts = content.parts
+        if content.role != "user" or not parts or len(parts) < 2:
+            continue
+        first_text = parts[0].text
+        if not first_text or not first_text.startswith(_OTHER_AGENT_PREAMBLE_PREFIX):
+            continue
+
+        updated_parts: list[types.Part] | None = None
+        for part_idx in range(1, len(parts)):
+            part = parts[part_idx]
+            if not part.text:
+                continue
+            parsed = _parse_quoted_tool_result(part.text)
+            if parsed is None:
+                continue
+            author, tool_name, body = parsed
+            key = (author, tool_name)
+            queue = older_quoted_by_key.get(key)
+
+            matched_response: Mapping[str, Any] | None = None
+            if queue:
+                for idx, candidate in enumerate(queue):
+                    if _elide_quote_markers(str(candidate)) == body:
+                        matched_response = candidate
+                        del queue[idx]
+                        break
+
+            if not _quoted_body_needs_compaction(tool_name, body, max_chars=max_chars):
+                continue
+
+            replacement_body: str | None = None
+            if matched_response is not None:
+                compacted, changed = compact_tool_response(
+                    tool_name, matched_response, max_chars=max_chars
+                )
+                encoded = json.dumps(compacted, separators=(",", ":"), default=str)
+                if changed or len(encoded) < len(body):
+                    replacement_body = encoded
+            elif kept_quoted_counts.get(key, 0) == 0:
+                replacement_body = json.dumps(
+                    {
+                        "original_chars": len(body),
+                        "_compacted": _compacted_note(
+                            tool_name,
+                            f"omitted quoted {author} tool output ({len(body)} chars)",
+                        ),
+                    },
+                    separators=(",", ":"),
+                )
+
+            if replacement_body is None:
+                continue
+
+            safe_body = _elide_quote_markers(replacement_body)
+            new_text = (
+                f"[{author}] `{tool_name}` tool returned result:\n"
+                f"{_QUOTED_BEGIN}\n{safe_body}\n{_QUOTED_END}"
+            )
+            if updated_parts is None:
+                updated_parts = list(parts)
+            updated_parts[part_idx] = part.model_copy(update={"text": new_text})
+            pruned_count += 1
+
+        if updated_parts is not None:
+            new_contents[content_idx] = content.model_copy(
+                update={"parts": updated_parts}
+            )
+
+    return new_contents, pruned_count
 
 
 def prune_older_tool_outputs(
@@ -779,22 +1087,33 @@ class ToolOutputPruningPlugin(BasePlugin):
             if session is None or not session.events:
                 return None
 
-            protected = _count_protected_function_responses(
+            protected, older_quoted, kept_quoted = _classify_session_tool_responses(
                 session.events,
                 current_invocation_id=callback_context.invocation_id,
                 keep_raw_tool_turns=self.keep_raw_tool_turns,
+                current_agent_name=getattr(callback_context, "agent_name", None),
+                current_branch=getattr(callback_context, "branch", None),
             )
-            new_contents, pruned = prune_older_tool_outputs(
+            new_contents, pruned_direct = prune_older_tool_outputs(
                 llm_request.contents,
                 keep_last_responses=protected,
                 max_chars=self.max_old_tool_chars,
             )
+            new_contents, pruned_quoted = _prune_quoted_tool_outputs(
+                new_contents,
+                older_quoted_by_key=older_quoted,
+                kept_quoted_counts=kept_quoted,
+                max_chars=self.max_old_tool_chars,
+            )
+            pruned = pruned_direct + pruned_quoted
             if pruned:
                 llm_request.contents = new_contents
                 logger.debug(
-                    "Pruned %d older tool response(s) from LLM request "
-                    "(kept %d recent raw).",
+                    "Pruned %d older tool response(s) (%d direct, %d quoted) "
+                    "from LLM request (kept %d recent direct raw).",
                     pruned,
+                    pruned_direct,
+                    pruned_quoted,
                     protected,
                 )
         except Exception as exc:  # Never break a user turn on a pruning error.
